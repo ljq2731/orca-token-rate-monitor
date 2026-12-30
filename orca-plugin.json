@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-rate-monitor",
   "name": "Token Rate Monitor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "author": {
     "name": "ljq2731",

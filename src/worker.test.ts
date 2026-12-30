@@ -194,7 +194,8 @@ test('buildStatusBarView enforces length caps across all display modes', () => {
       focusedWorkspaceId: 'ws-a'
     })
     assert.ok(view.text.length > 0 && view.text.length <= 64, `mode ${mode} text too long`)
-    assert.ok(view.tooltip.length > 0 && view.tooltip.length <= 256, `mode ${mode} tooltip too long`)
+    assert.ok(view.tooltip.length > 0 && view.tooltip.length <= 96, `mode ${mode} tooltip too long`)
+    assert.ok(!view.tooltip.includes('\n'), `mode ${mode} tooltip should stay single-line`)
   }
 })
 

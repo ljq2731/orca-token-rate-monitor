@@ -695,47 +695,35 @@ export function buildStatusBarView(params: {
     tone = 'warning'
   }
 
-  // 组装悬停 tooltip（Host API 限制 <= 256 字符）
-  const lines: string[] = []
-  const agentTag = agentDisplayName(current.agent)
-  const crossWs =
+  // 组装精简的单行悬停 tooltip（Orca 状态栏 tooltip 为单行气泡，控制在 ~85 字符内避免拉成超长横条）
+  const parts: string[] = []
+  const isCrossWs = Boolean(
     focusedWorkspaceId && current.workspaceId && current.workspaceId !== focusedWorkspaceId
-      ? ' [其他工作区]'
-      : ''
-  lines.push(`[${agentTag}] ${truncateText(current.title || '未命名对话', 28)}${crossWs}`)
-  if (current.model) {
-    lines.push(`模型: ${truncateText(current.model, 36)}`)
-  }
-  const rateParts = [`最新 ${formatRate(current.latestTokPerSec)}`]
-  if (current.avgTokPerSec !== null) rateParts.push(`均值 ${formatRate(current.avgTokPerSec)}`)
-  if (current.peakTokPerSec !== null) rateParts.push(`峰值 ${formatRate(current.peakTokPerSec)}`)
-  lines.push(`速率: ${rateParts.join(' | ')}`)
-
-  const tokParts = [`输出 ${formatTokens(current.outputTokens)}`]
-  if (current.reasoningTokens > 0) tokParts.push(`推理 ${formatTokens(current.reasoningTokens)}`)
-  if (current.inputTokens > 0) tokParts.push(`输入 ${formatTokens(current.inputTokens)}`)
-  if (current.avgTtftMs !== null) tokParts.push(`TTFT ${formatTtft(current.avgTtftMs)}`)
-  lines.push(`用量: ${tokParts.join(' · ')}`)
-
-  const others = conversations
-    .filter((c) => c.id !== current.id && (c.latestTokPerSec !== null || c.avgTokPerSec !== null))
-    .slice(0, 2)
-  if (others.length > 0) {
-    const brief = others
-      .map(
-        (c) =>
-          `${truncateText(c.title, 12)} ${formatRate(c.latestTokPerSec ?? c.avgTokPerSec, true)}`
-      )
-      .join(' / ')
-    lines.push(`近期: ${brief}`)
+  )
+  if (isCrossWs) {
+    parts.push(truncateText(current.title || agentDisplayName(current.agent), 16))
+  } else if (current.model) {
+    parts.push(truncateText(current.model, 24))
+  } else {
+    parts.push(agentDisplayName(current.agent))
   }
 
-  lines.push(`模式: ${DISPLAY_MODE_LABELS[displayMode]}（点击切换）`)
-
-  let tooltip = lines.join('\n')
-  if (tooltip.length > 256) {
-    tooltip = truncateText(tooltip, 256)
+  if (current.peakTokPerSec !== null) {
+    parts.push(`峰 ${formatRate(current.peakTokPerSec, true)}`)
   }
+  if (current.avgTtftMs !== null) {
+    parts.push(`TTFT ${formatTtft(current.avgTtftMs)}`)
+  }
+  if (current.outputTokens > 0) {
+    const io =
+      current.inputTokens > 0
+        ? `出 ${formatTokens(current.outputTokens)} / 入 ${formatTokens(current.inputTokens)}`
+        : `出 ${formatTokens(current.outputTokens)}`
+    parts.push(io)
+  }
+  parts.push('点击切换模式')
+
+  const tooltip = truncateText(parts.join(' · '), 96)
 
   return { text, tooltip, tone }
 }
