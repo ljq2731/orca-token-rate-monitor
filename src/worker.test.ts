@@ -5,7 +5,8 @@ import {
   parseAcpResponseTimestamps,
   parseAntigravityTranscript,
   parseGenericAgentJsonl,
-  parseOpenCodeMessages
+  parseOpenCodeMessages,
+  selectCurrentConversation
 } from './metrics.ts'
 import type { ConversationRate } from './protocol.ts'
 import * as main from './worker.ts'
@@ -210,6 +211,33 @@ test('parseGenericAgentJsonl parses Claude-style usage entries', () => {
   assert.equal(metrics.model, 'claude-sonnet-4-6')
   assert.equal(metrics.latestTokPerSec, 60)
   assert.equal(metrics.outputTokens, 600)
+})
+
+test('selectCurrentConversation strictly follows activeSessionId within the same workspace', () => {
+  const sharedWsConvs: ConversationRate[] = [
+    { ...SAMPLE_CONVERSATIONS[0], workspaceId: 'ws-shared', status: 'working' },
+    { ...SAMPLE_CONVERSATIONS[1], workspaceId: 'ws-shared', status: 'done' }
+  ]
+
+  // 即使 Antigravity 在同一工作区处于 working，切换到 OpenCode Tab 时必须显示 OpenCode
+  const pickedOpenCode = selectCurrentConversation(sharedWsConvs, {
+    focusedWorkspaceId: 'ws-shared',
+    activeSessionId: 'sess-oc-2',
+    liveSessionIds: new Set(['sess-agy-1']),
+    workingSessionIds: new Set(['sess-agy-1']),
+    openTabSessionIds: new Set(['sess-agy-1', 'sess-oc-2'])
+  })
+  assert.equal(pickedOpenCode?.id, 'sess-oc-2')
+
+  // 切换到尚无 token 记录的新会话 Tab 时，不回退误显示隔壁 Antigravity
+  const pickedEmpty = selectCurrentConversation(sharedWsConvs, {
+    focusedWorkspaceId: 'ws-shared',
+    activeSessionId: 'brand-new-session',
+    liveSessionIds: new Set(['sess-agy-1']),
+    workingSessionIds: new Set(['sess-agy-1']),
+    openTabSessionIds: new Set(['sess-agy-1'])
+  })
+  assert.equal(pickedEmpty, null)
 })
 
 test('buildStatusBarView enforces length caps across all display modes', () => {

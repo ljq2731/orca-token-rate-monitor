@@ -3,6 +3,7 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   buildWorkspaceLookup,
   LocalRateCollector,
+  type ActiveTabFocus,
   type HostAgentInfo,
   type HostSessionInfo
 } from './collectors.ts'
@@ -69,7 +70,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let focusedWorkspaceId: string | null = null
   let focusedWorkspaceName: string | null = null
   let lastStatusBarKey = ''
+  let lastProfileStateVersion: string | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let focusWatchTimer: ReturnType<typeof setInterval> | null = null
   let inFlight: Promise<RatesSnapshot> | null = null
   let disposed = false
 
@@ -157,9 +160,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     let conversations: ConversationRate[]
     let liveSessionIds = new Set<string>()
     let openTabSessionIds = new Set<string>()
+    let activeFocus: ActiveTabFocus = {
+      workspaceId: ctxWorkspaceId,
+      tabId: null,
+      sessionId: null,
+      tabTitle: null,
+      tabAgent: null
+    }
 
     if (mockConversations !== null) {
       conversations = mockConversations.map((c) => ({ ...c }))
+      try {
+        const mockActiveId = await orca.storage.get('__mockActiveSessionId')
+        if (typeof mockActiveId === 'string' && mockActiveId.length > 0) {
+          activeFocus.sessionId = mockActiveId
+        }
+      } catch {
+        // ignore
+      }
       for (const a of hostAgents) {
         if (!a.sessionId) continue
         const found = conversations.find((c) => c.id === a.sessionId || c.nativeId === a.sessionId)
@@ -171,13 +189,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         workspaces: workspaceLookup,
         hostSessions,
         hostAgents,
+        focusedWorkspaceId: ctxWorkspaceId,
         includeReasoning: currentSettings.includeReasoning,
         now
       })
       conversations = collected.conversations
       liveSessionIds = collected.liveSessionIds
       openTabSessionIds = collected.openTabSessionIds
+      activeFocus = collected.activeFocus
+      lastProfileStateVersion = collector.getProfileStateVersion()
     }
+
+    const effectiveWorkspaceId = activeFocus.workspaceId ?? ctxWorkspaceId
+    const effectiveWorkspaceName =
+      (effectiveWorkspaceId ? workspaceLookup.byId.get(effectiveWorkspaceId)?.name : null) ??
+      ctxWorkspaceName
 
     const workingSessionIds = new Set<string>()
     for (const a of hostAgents) {
@@ -198,7 +224,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const activeCount = conversations.filter((c) => c.status === 'working').length
     const current = selectCurrentConversation(conversations, {
-      focusedWorkspaceId: ctxWorkspaceId,
+      focusedWorkspaceId: effectiveWorkspaceId,
+      activeSessionId: activeFocus.sessionId,
       liveSessionIds,
       workingSessionIds,
       openTabSessionIds
@@ -210,13 +237,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       activeCount,
       displayMode: currentSettings.displayMode,
       showTotalTokens: currentSettings.showTotalTokens,
-      focusedWorkspaceId: ctxWorkspaceId
+      focusedWorkspaceId: effectiveWorkspaceId,
+      activeTabMeta: activeFocus.sessionId
+        ? { title: activeFocus.tabTitle, agent: activeFocus.tabAgent }
+        : null
     })
 
     const snapshot: RatesSnapshot = {
       updatedAt: now,
-      focusedWorkspaceId: ctxWorkspaceId,
-      focusedWorkspaceName: ctxWorkspaceName,
+      focusedWorkspaceId: effectiveWorkspaceId,
+      focusedWorkspaceName: effectiveWorkspaceName,
       currentConversationId: current?.id ?? null,
       activeCount,
       statusBarText: bar.text,
@@ -249,6 +279,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       clearInterval(pollTimer)
       pollTimer = null
     }
+    if (focusWatchTimer) {
+      clearInterval(focusWatchTimer)
+      focusWatchTimer = null
+    }
     if (disposed) return
     const ms = Math.max(1000, currentSettings.pollIntervalSec * 1000)
     pollTimer = setInterval(() => {
@@ -257,6 +291,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // 不阻止测试环境 Node 进程自然退出
     if (typeof pollTimer === 'object' && pollTimer !== null && 'unref' in pollTimer) {
       ;(pollTimer as { unref(): void }).unref()
+    }
+
+    // 400ms 极轻量 stat 检查 profile-state.db / -wal 变化：同一工作区内切换会话 Tab 时立刻刷新状态栏
+    focusWatchTimer = setInterval(() => {
+      if (disposed || inFlight) return
+      const nextVersion = collector.getProfileStateVersion()
+      if (nextVersion && nextVersion !== lastProfileStateVersion) {
+        lastProfileStateVersion = nextVersion
+        void refresh()
+      }
+    }, 400)
+    if (typeof focusWatchTimer === 'object' && focusWatchTimer !== null && 'unref' in focusWatchTimer) {
+      ;(focusWatchTimer as { unref(): void }).unref()
     }
   }
 
@@ -362,6 +409,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (pollTimer) {
       clearInterval(pollTimer)
       pollTimer = null
+    }
+    if (focusWatchTimer) {
+      clearInterval(focusWatchTimer)
+      focusWatchTimer = null
     }
     for (const d of disposables) {
       try {

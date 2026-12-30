@@ -654,11 +654,20 @@ export function selectCurrentConversation(
   conversations: readonly ConversationRate[],
   options: {
     focusedWorkspaceId: string | null
+    activeSessionId?: string | null
     liveSessionIds: ReadonlySet<string>
     workingSessionIds: ReadonlySet<string>
     openTabSessionIds: ReadonlySet<string>
   }
 ): ConversationRate | null {
+  // 1. 若已知 Orca 当前激活的精确会话 Tab，严格匹配该会话；若该会话尚无 token 数据则返回 null，绝不误报同工作区的其他对话
+  if (options.activeSessionId) {
+    const exact = conversations.find(
+      (c) => c.id === options.activeSessionId || c.nativeId === options.activeSessionId
+    )
+    return exact ?? null
+  }
+
   if (conversations.length === 0) return null
 
   const matchesId = (conv: ConversationRate, set: ReadonlySet<string>): boolean =>
@@ -689,13 +698,13 @@ export function selectCurrentConversation(
     return ranked[0] ?? null
   }
 
-  // 1. 当前工作区中优先选取正在运行 / 活跃 / 最新更新的对话
+  // 2. 未定位到具体会话 Tab 时，在当前工作区中优先选取正在运行 / 活跃 / 最新更新的对话
   if (inFocusedWs.length > 0) {
     const focused = pickBest(inFocusedWs)
     if (focused) return focused
   }
 
-  // 2. 若当前工作区没有对话，回退全局最活跃/最近对话
+  // 3. 若当前工作区没有对话，回退全局最活跃/最近对话
   return pickBest(conversations)
 }
 
@@ -706,18 +715,33 @@ export function buildStatusBarView(params: {
   displayMode: DisplayMode
   showTotalTokens: boolean
   focusedWorkspaceId: string | null
+  activeTabMeta?: { title: string | null; agent: string | null } | null
 }): {
   text: string
   tooltip: string
   tone: RatesSnapshot['statusBarTone']
 } {
-  const { current, conversations, activeCount, displayMode, showTotalTokens, focusedWorkspaceId } =
-    params
+  const {
+    current,
+    conversations,
+    activeCount,
+    displayMode,
+    showTotalTokens,
+    focusedWorkspaceId,
+    activeTabMeta
+  } = params
 
   if (!current) {
+    const tabLabel = activeTabMeta?.agent
+      ? `${agentDisplayName(activeTabMeta.agent)}${activeTabMeta.title ? ` · ${truncateText(activeTabMeta.title, 20)}` : ''}`
+      : activeTabMeta?.title
+        ? truncateText(activeTabMeta.title, 24)
+        : null
     return {
       text: '— tok/s',
-      tooltip: '暂无对话 Token 速率数据（打开任意对话后自动显示，点击切换显示模式）',
+      tooltip: tabLabel
+        ? `${tabLabel} · 暂无 Token 速率数据 · 点击切换模式`
+        : '暂无对话 Token 速率数据 · 点击切换模式',
       tone: 'neutral'
     }
   }

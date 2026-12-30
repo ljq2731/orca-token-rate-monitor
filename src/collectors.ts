@@ -107,6 +107,20 @@ type CachedAcpLog = {
   map: Map<string, number>
 }
 
+export type ActiveTabFocus = {
+  workspaceId: string | null
+  tabId: string | null
+  sessionId: string | null
+  tabTitle: string | null
+  tabAgent: string | null
+}
+
+type CachedProfileFocus = {
+  version: string
+  workspaceId: string | null
+  focus: ActiveTabFocus
+}
+
 type HistoryDeltaTracker = {
   lastTokens: number
   lastAt: number
@@ -167,6 +181,7 @@ export class LocalRateCollector {
   private sqliteOpenerPromise: Promise<SqliteOpener | null> | null = null
   private fileCache = new Map<string, CachedFileMetrics>()
   private acpLogCache = new Map<string, CachedAcpLog>()
+  private profileFocusCache: CachedProfileFocus | null = null
   private domainCache: {
     version: string
     records: OrcaDomainRecord[]
@@ -856,19 +871,204 @@ export class LocalRateCollector {
     return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
+  private resolveProfileStateDbPath(): string | null {
+    let profileId = 'local-default'
+    try {
+      const idxPath = path.join(this.orcaDataDir, 'orca-profile-index.json')
+      if (fs.existsSync(idxPath)) {
+        const idx = JSON.parse(fs.readFileSync(idxPath, 'utf8')) as { activeProfileId?: string }
+        if (typeof idx.activeProfileId === 'string' && idx.activeProfileId.trim()) {
+          profileId = idx.activeProfileId.trim()
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const dbPath = path.join(this.orcaDataDir, 'profiles', profileId, 'profile-state.db')
+    return fs.existsSync(dbPath) ? dbPath : null
+  }
+
+  /** 极轻量 stat 检查，用于快速感知用户切换了会话 Tab */
+  getProfileStateVersion(): string | null {
+    const dbPath = this.resolveProfileStateDbPath()
+    return dbPath ? fileVersionKey(dbPath) : null
+  }
+
+  /**
+   * 从当前 profile 的 profile-state.db (domain = 'workspaceSession') 读取精确的聚焦工作区与激活会话 Tab。
+   * 解决同一工作区内同时打开多个对话（如 Antigravity + OpenCode）时切换标签无法被 workspace.readContext 区分的问题。
+   */
+  async readActiveTabFocus(focusedWorkspaceId: string | null): Promise<ActiveTabFocus> {
+    const empty: ActiveTabFocus = {
+      workspaceId: focusedWorkspaceId,
+      tabId: null,
+      sessionId: null,
+      tabTitle: null,
+      tabAgent: null
+    }
+    const dbPath = this.resolveProfileStateDbPath()
+    if (!dbPath) return empty
+
+    const version = fileVersionKey(dbPath)
+    if (!version) return empty
+
+    if (
+      this.profileFocusCache &&
+      this.profileFocusCache.version === version &&
+      this.profileFocusCache.workspaceId === focusedWorkspaceId
+    ) {
+      return this.profileFocusCache.focus
+    }
+
+    const openDb = await this.getSqliteOpener()
+    if (!openDb) return empty
+
+    let db: ReadOnlyDb | null = null
+    try {
+      db = openDb(dbPath)
+      const rows = db.all(
+        `SELECT part_key, payload FROM profile_state_document_parts
+         WHERE domain = 'workspaceSession'
+           AND (
+             part_key IN ('["activeWorkspaceKey"]', '["activeWorktreeId"]', '["activeTabId"]')
+             OR part_key LIKE '["activeGroupIdByWorktree",%'
+             OR part_key LIKE '["activeTabIdByWorktree",%'
+             OR part_key LIKE '["tabGroups",%'
+             OR part_key LIKE '["unifiedTabs",%'
+           )`
+      )
+
+      const byKey = new Map<string, unknown>()
+      for (const r of rows) {
+        if (typeof r.part_key !== 'string' || typeof r.payload !== 'string') continue
+        try {
+          byKey.set(r.part_key, JSON.parse(r.payload))
+        } catch {
+          // ignore
+        }
+      }
+
+      // 优先以 Host API 实时上报的 focusedWorkspaceId 为权威，缺失时才回退 profile-state.db
+      let workspaceId: string | null = focusedWorkspaceId
+      if (!workspaceId) {
+        const rawWsKey = byKey.get('["activeWorkspaceKey"]')
+        const rawWtId = byKey.get('["activeWorktreeId"]')
+        if (typeof rawWsKey === 'string' && rawWsKey.length > 0) {
+          workspaceId = rawWsKey.startsWith('worktree:')
+            ? rawWsKey.slice('worktree:'.length)
+            : rawWsKey
+        } else if (typeof rawWtId === 'string' && rawWtId.length > 0) {
+          workspaceId = rawWtId
+        }
+      }
+
+      let activeTabId: string | null = null
+      if (workspaceId) {
+        const activeGroupKey = JSON.stringify(['activeGroupIdByWorktree', workspaceId])
+        const tabGroupsKey = JSON.stringify(['tabGroups', workspaceId])
+        const activeTabKey = JSON.stringify(['activeTabIdByWorktree', workspaceId])
+
+        const activeGroupId = byKey.get(activeGroupKey)
+        const tabGroups = byKey.get(tabGroupsKey)
+        if (Array.isArray(tabGroups)) {
+          const group =
+            tabGroups.find(
+              (g) =>
+                g &&
+                typeof g === 'object' &&
+                (g as Record<string, unknown>).id === activeGroupId
+            ) ?? tabGroups[0]
+          const grpActive =
+            group && typeof group === 'object'
+              ? (group as Record<string, unknown>).activeTabId
+              : null
+          if (typeof grpActive === 'string' && grpActive.length > 0) {
+            activeTabId = grpActive
+          }
+        }
+        if (!activeTabId) {
+          const direct = byKey.get(activeTabKey)
+          if (typeof direct === 'string' && direct.length > 0) {
+            activeTabId = direct
+          }
+        }
+      }
+
+      if (!activeTabId) {
+        const globalActive = byKey.get('["activeTabId"]')
+        if (typeof globalActive === 'string' && globalActive.length > 0) {
+          activeTabId = globalActive
+        }
+      }
+
+      let sessionId: string | null = null
+      let tabTitle: string | null = null
+      let tabAgent: string | null = null
+
+      if (workspaceId && activeTabId) {
+        const unifiedTabs = byKey.get(JSON.stringify(['unifiedTabs', workspaceId]))
+        if (Array.isArray(unifiedTabs)) {
+          const tab = unifiedTabs.find(
+            (t) => t && typeof t === 'object' && (t as Record<string, unknown>).id === activeTabId
+          ) as Record<string, unknown> | undefined
+          if (tab) {
+            if (tab.contentType === 'agent-session' && typeof tab.entityId === 'string') {
+              sessionId = tab.entityId
+            }
+            if (typeof tab.customLabel === 'string' && tab.customLabel.trim()) {
+              tabTitle = tab.customLabel.trim()
+            } else if (typeof tab.label === 'string' && tab.label.trim()) {
+              tabTitle = tab.label.trim()
+            }
+            if (typeof tab.agentSessionAgent === 'string' && tab.agentSessionAgent.trim()) {
+              tabAgent = tab.agentSessionAgent.trim()
+            }
+          }
+        }
+      }
+
+      if (!sessionId && activeTabId && activeTabId.startsWith('structured-agent-session-')) {
+        sessionId = activeTabId.slice('structured-agent-session-'.length)
+      }
+
+      const focus: ActiveTabFocus = {
+        workspaceId,
+        tabId: activeTabId,
+        sessionId,
+        tabTitle,
+        tabAgent
+      }
+      this.profileFocusCache = { version, workspaceId: focusedWorkspaceId, focus }
+      return focus
+    } catch {
+      return empty
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async collectAll(params: {
     workspaces: WorkspaceLookup
     hostSessions: readonly HostSessionInfo[]
     hostAgents: readonly HostAgentInfo[]
+    focusedWorkspaceId: string | null
     includeReasoning: boolean
     now?: number
   }): Promise<{
     conversations: ConversationRate[]
     liveSessionIds: Set<string>
     openTabSessionIds: Set<string>
+    activeFocus: ActiveTabFocus
   }> {
     const now = params.now ?? Date.now()
-    const domain = await this.readOrcaDomainState()
+    const [domain, activeFocus] = await Promise.all([
+      this.readOrcaDomainState(),
+      this.readActiveTabFocus(params.focusedWorkspaceId)
+    ])
 
     const agy = this.collectAntigravity(domain.byNativeId, params.workspaces)
     const opencode = await this.collectOpenCode(
@@ -903,7 +1103,8 @@ export class LocalRateCollector {
     return {
       conversations: merged,
       liveSessionIds: domain.liveSessionIds,
-      openTabSessionIds: domain.openTabSessionIds
+      openTabSessionIds: domain.openTabSessionIds,
+      activeFocus
     }
   }
 }
