@@ -1,0 +1,123 @@
+{
+  "manifestVersion": 2,
+  "id": "token-rate-monitor",
+  "name": "Token Rate Monitor",
+  "version": "1.0.0",
+  "license": "MIT",
+  "author": {
+    "name": "ljq2731",
+    "url": "https://github.com/ljq2731"
+  },
+  "repository": "https://github.com/ljq2731/orca-token-rate-monitor",
+  "homepage": "https://github.com/ljq2731/orca-token-rate-monitor",
+  "description": "Display per-conversation token generation speed (tok/s) in Orca's bottom status bar, with a companion panel for all conversations.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "token-rate",
+        "text": "— tok/s",
+        "icon": "zap",
+        "tone": "neutral",
+        "tooltip": "当前对话 Token 速率（点击切换显示模式）",
+        "alignment": "right",
+        "command": "token-rate-monitor.cycle-mode"
+      }
+    ],
+    "panels": [
+      {
+        "id": "rates",
+        "title": "Token 速率",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "token-rate-monitor.cycle-mode",
+        "title": "切换状态栏 Token 速率显示模式"
+      },
+      {
+        "id": "token-rate-monitor.refresh",
+        "title": "立即刷新对话 Token 速率"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "displayMode",
+        "title": "状态栏显示模式",
+        "description": "控制底部状态栏中 Token 速率的展示格式。",
+        "type": "string",
+        "default": "current",
+        "enum": [
+          "current",
+          "latest",
+          "average",
+          "compact",
+          "fleet"
+        ],
+        "enumLabels": [
+          "当前对话（最新 + 均值）",
+          "仅最新一轮速率",
+          "仅对话平均速率",
+          "精简模式",
+          "当前对话 + 活跃会话数"
+        ]
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "刷新间隔（秒）",
+        "description": "后台轮询更新状态栏速率的时间间隔。",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 30
+      },
+      {
+        "key": "includeReasoning",
+        "title": "计入推理 Token",
+        "description": "对区分 reasoning 与 output 的会话（如 OpenCode），将推理 Token 计入输出生成速率。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showTotalTokens",
+        "title": "状态栏附带输出 Token 总量",
+        "description": "在状态栏速率旁附带当前对话的累计输出 Token 数。",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
