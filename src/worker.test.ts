@@ -2,6 +2,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 
 import {
   buildStatusBarView,
+  parseAcpResponseTimestamps,
   parseAntigravityTranscript,
   parseGenericAgentJsonl,
   parseOpenCodeMessages
@@ -29,6 +30,7 @@ const SAMPLE_CONVERSATIONS: ConversationRate[] = [
     outputTokens: 3240,
     rawOutputTokens: 3240,
     reasoningTokens: 0,
+    contextTokens: 77900,
     inputTokens: 26500,
     cacheReadTokens: 51400,
     totalTokens: 81140,
@@ -65,6 +67,7 @@ const SAMPLE_CONVERSATIONS: ConversationRate[] = [
     outputTokens: 77239,
     rawOutputTokens: 29677,
     reasoningTokens: 47562,
+    contextTokens: 280270,
     inputTokens: 5148,
     cacheReadTokens: 3910400,
     totalTokens: 3992787,
@@ -86,7 +89,7 @@ const SAMPLE_CONVERSATIONS: ConversationRate[] = [
   }
 ]
 
-test('parseAntigravityTranscript computes per-turn and average token rates accurately', () => {
+test('parseAntigravityTranscript deducts TTFT, ignores ERROR_MESSAGE, and tracks contextTokens', () => {
   const lines = [
     JSON.stringify({
       step_index: 1,
@@ -95,7 +98,8 @@ test('parseAntigravityTranscript computes per-turn and average token rates accur
       model: 'gemini-4-neon-high',
       input_tokens: 16062,
       cache_read_tokens: 0,
-      output_tokens: 324
+      output_tokens: 324,
+      tool_calls: [{ name: 'run' }]
     }),
     JSON.stringify({
       step_index: 2,
@@ -109,13 +113,15 @@ test('parseAntigravityTranscript computes per-turn and average token rates accur
       model: 'gemini-4-neon-high',
       input_tokens: 2797,
       cache_read_tokens: 14653,
-      output_tokens: 1000
+      output_tokens: 1000,
+      response_id: 'rid-test-2',
+      tool_calls: [{ name: 'a' }, { name: 'b' }]
     }),
-    // 多个并行工具调用：耗时应按最后一个工具步骤 created_at (03:40:53Z) 计算，而非第一个 (03:40:45Z)
+    // 多个并行工具调用：耗时应按最后一个 GENERIC (03:40:53Z) 计算，忽略随后的 ERROR_MESSAGE (03:50:00Z)
     JSON.stringify({
       step_index: 4,
       type: 'GENERIC',
-      created_at: '2026-12-30T03:40:45Z'
+      created_at: '2026-12-30T03:40:48Z'
     }),
     JSON.stringify({
       step_index: 5,
@@ -124,24 +130,47 @@ test('parseAntigravityTranscript computes per-turn and average token rates accur
     }),
     JSON.stringify({
       step_index: 6,
+      type: 'ERROR_MESSAGE',
+      created_at: '2026-12-30T03:50:00Z'
+    }),
+    JSON.stringify({
+      step_index: 7,
       type: 'PLANNER_RESPONSE',
-      created_at: '2026-12-30T03:41:00Z',
+      created_at: '2026-12-30T03:51:00Z',
       model: 'gemini-4-neon-high',
       input_tokens: 1000,
-      cache_read_tokens: 5000,
+      cache_read_tokens: 20000,
       output_tokens: 400
     })
   ].join('\n')
 
-  const mtimeMs = Date.parse('2026-12-30T03:41:05.000Z')
-  const metrics = parseAntigravityTranscript(lines, mtimeMs)
+  // rid-test-2 的首包到达在 03:40:48.500Z（TTFT = 5.5s，纯解码耗时 03:40:53.500 - 03:40:48.500 = 5.0s -> 200 tok/s）
+  const firstTokenMap = new Map<string, number>([
+    ['rid-test-2', Date.parse('2026-12-30T03:40:48.500Z')]
+  ])
+  const mtimeMs = Date.parse('2026-12-30T03:51:05.000Z')
+  const metrics = parseAntigravityTranscript(lines, mtimeMs, firstTokenMap)
 
   assert.equal(metrics.model, 'gemini-4-neon-high')
   assert.equal(metrics.turns, 3)
   assert.equal(metrics.outputTokens, 324 + 1000 + 400)
-  assert.equal(metrics.peakTokPerSec, 100)
+  assert.equal(metrics.contextTokens, 21000)
+  assert.equal(metrics.avgTtftMs, 5500)
+  // 第 2 轮扣除 TTFT 后为 1000 / 5s = 200 tok/s
+  assert.equal(metrics.peakTokPerSec, 200)
+  // 最后一轮纯文本回复: 400 / 5s = 80 tok/s
   assert.equal(metrics.latestTokPerSec, 80)
-  assert.equal(metrics.avgTokPerSec, 86.2)
+})
+
+test('parseAcpResponseTimestamps extracts glog ResponseID timestamps', () => {
+  const sampleLog = [
+    'I1230 17:05:47.393491     484 http_helpers.go:974] URL: https://example/stream Trace: 0x1 ResponseID: abc_123-XYZ',
+    'I1230 17:06:02.239420     484 http_helpers.go:974] URL: https://example/stream Trace: 0x2 ResponseID: def456'
+  ].join('\n')
+  const map = parseAcpResponseTimestamps(sampleLog, 2026)
+  assert.equal(map.size, 2)
+  assert.equal(map.get('abc_123-XYZ'), new Date(2026, 11, 30, 17, 5, 47, 393).getTime())
+  assert.equal(map.get('def456'), new Date(2026, 11, 30, 17, 6, 2, 239).getTime())
 })
 
 test('parseOpenCodeMessages uses streamed - firstToken and respects includeReasoning', () => {

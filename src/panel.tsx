@@ -339,12 +339,19 @@ export default function TokenRatePanel() {
                 { label: '会话平均速率', value: formatRate(inspected.avgTokPerSec) },
                 { label: '峰值速率', value: formatRate(inspected.peakTokPerSec), tone: 'success' },
                 { label: '平均 TTFT', value: formatTtft(inspected.avgTtftMs) },
+                {
+                  label: '当前上下文',
+                  value: inspected.contextTokens > 0 ? formatTokens(inspected.contextTokens) : '—'
+                },
                 { label: '累计输出 Token', value: formatTokens(inspected.outputTokens) },
                 {
                   label: '推理 Token',
                   value: inspected.reasoningTokens > 0 ? formatTokens(inspected.reasoningTokens) : '—'
                 },
-                { label: '输入 / 缓存读取', value: `${formatTokens(inspected.inputTokens)} / ${formatTokens(inspected.cacheReadTokens)}` },
+                {
+                  label: '累计输入（未缓存 / 缓存）',
+                  value: `${formatTokens(inspected.inputTokens)} / ${formatTokens(inspected.cacheReadTokens)}`
+                },
                 { label: '有效统计轮次', value: `${inspected.turns} 轮` }
               ]}
             />

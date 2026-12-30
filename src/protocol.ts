@@ -34,6 +34,7 @@ export type ConversationRate = {
   outputTokens: number
   rawOutputTokens: number
   reasoningTokens: number
+  contextTokens: number
   inputTokens: number
   cacheReadTokens: number
   totalTokens: number

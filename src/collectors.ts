@@ -4,6 +4,7 @@ import * as path from 'node:path'
 import * as proc from 'node:process'
 
 import {
+  parseAcpResponseTimestamps,
   parseAntigravityTranscript,
   parseGenericAgentJsonl,
   parseOpenCodeMessages,
@@ -16,6 +17,7 @@ import type { ConversationRate, ConversationStatus } from './protocol.ts'
 export type OrcaDomainRecord = {
   sessionId: string
   nativeId: string | null
+  allNativeIds: string[]
   provider: string
   workspaceId: string | null
   title: string | null
@@ -95,7 +97,14 @@ type CachedFileMetrics = {
   mtimeMs: number
   size: number
   includeReasoning: boolean
+  extraKey: string
   metrics: ParsedTranscriptMetrics
+}
+
+type CachedAcpLog = {
+  mtimeMs: number
+  size: number
+  map: Map<string, number>
 }
 
 type HistoryDeltaTracker = {
@@ -157,6 +166,7 @@ export function resolveOpenCodeDbPaths(): string[] {
 export class LocalRateCollector {
   private sqliteOpenerPromise: Promise<SqliteOpener | null> | null = null
   private fileCache = new Map<string, CachedFileMetrics>()
+  private acpLogCache = new Map<string, CachedAcpLog>()
   private domainCache: {
     version: string
     records: OrcaDomainRecord[]
@@ -246,9 +256,26 @@ export class LocalRateCollector {
             (typeof convTitle?.title === 'string' && convTitle.title.trim()) ||
             null
 
+          const chain = Array.isArray(parsed.providerHandleChain)
+            ? (parsed.providerHandleChain as { handle?: Record<string, unknown> }[])
+            : []
+          const allNativeIds: string[] = []
+          for (const item of chain) {
+            const h = item?.handle
+            const nid = h?.nativeId ?? h?.sessionId ?? h?.threadId
+            if (typeof nid === 'string' && nid.length > 0 && !allNativeIds.includes(nid)) {
+              allNativeIds.push(nid)
+            }
+          }
+          const primaryNative = typeof row.adopted_native_id === 'string' ? row.adopted_native_id : null
+          if (primaryNative && !allNativeIds.includes(primaryNative)) {
+            allNativeIds.push(primaryNative)
+          }
+
           records.push({
             sessionId,
-            nativeId: typeof row.adopted_native_id === 'string' ? row.adopted_native_id : null,
+            nativeId: primaryNative,
+            allNativeIds,
             provider: typeof parsed.provider === 'string' ? parsed.provider : 'unknown',
             workspaceId: typeof location?.workspaceId === 'string' ? location.workspaceId : null,
             title,
@@ -285,6 +312,9 @@ export class LocalRateCollector {
     for (const r of records) {
       bySessionId.set(r.sessionId, r)
       if (r.nativeId) byNativeId.set(r.nativeId, r)
+      for (const nid of r.allNativeIds) {
+        if (!byNativeId.has(nid)) byNativeId.set(nid, r)
+      }
       if (r.claimStatus === 'live') {
         liveSessionIds.add(r.sessionId)
         if (r.nativeId) liveSessionIds.add(r.nativeId)
@@ -308,6 +338,53 @@ export class LocalRateCollector {
     }
   }
 
+  private readAcpResponseMap(profileDir: string): { map: Map<string, number>; version: string } {
+    const combined = new Map<string, number>()
+    const logDir = path.join(profileDir, 'log')
+    if (!fs.existsSync(logDir)) return { map: combined, version: '' }
+
+    let files: string[]
+    try {
+      files = fs.readdirSync(logDir).filter((f) => f.startsWith('acp-server-') && f.endsWith('.log'))
+    } catch {
+      return { map: combined, version: '' }
+    }
+
+    const versionParts: string[] = []
+    for (const fn of files) {
+      const fullPath = path.join(logDir, fn)
+      let st: fs.Stats
+      try {
+        st = fs.statSync(fullPath)
+      } catch {
+        continue
+      }
+      versionParts.push(`${fn}:${st.size}`)
+
+      const cached = this.acpLogCache.get(fullPath)
+      let logMap: Map<string, number>
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        logMap = cached.map
+      } else {
+        const yearMatch = fn.match(/^acp-server-(\d{4})/)
+        const year = yearMatch ? Number(yearMatch[1]) : new Date(st.mtimeMs).getFullYear()
+        try {
+          const text = fs.readFileSync(fullPath, 'utf8')
+          logMap = parseAcpResponseTimestamps(text, year)
+          this.acpLogCache.set(fullPath, { mtimeMs: st.mtimeMs, size: st.size, map: logMap })
+        } catch {
+          continue
+        }
+      }
+
+      for (const [rid, ts] of logMap.entries()) {
+        if (!combined.has(rid)) combined.set(rid, ts)
+      }
+    }
+
+    return { map: combined, version: versionParts.join('|') }
+  }
+
   collectAntigravity(
     domainByNativeId: Map<string, OrcaDomainRecord>,
     workspaces: WorkspaceLookup
@@ -329,6 +406,8 @@ export class LocalRateCollector {
       const brainDir = path.join(profileDir, 'brain')
       if (!fs.existsSync(brainDir)) continue
 
+      const acpInfo = this.readAcpResponseMap(profileDir)
+
       let brains: fs.Dirent[]
       try {
         brains = fs.readdirSync(brainDir, { withFileTypes: true })
@@ -339,7 +418,10 @@ export class LocalRateCollector {
       for (const b of brains) {
         if (!b.isDirectory()) continue
         const nativeId = b.name
-        const transcriptPath = path.join(brainDir, nativeId, '.system_generated', 'logs', 'transcript.jsonl')
+        const logsDir = path.join(brainDir, nativeId, '.system_generated', 'logs')
+        const fullPath = path.join(logsDir, 'transcript_full.jsonl')
+        const compactPath = path.join(logsDir, 'transcript.jsonl')
+        const transcriptPath = fs.existsSync(fullPath) ? fullPath : compactPath
         if (!fs.existsSync(transcriptPath)) continue
 
         let st: fs.Stats
@@ -352,16 +434,22 @@ export class LocalRateCollector {
 
         let metrics: ParsedTranscriptMetrics
         const cached = this.fileCache.get(transcriptPath)
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (
+          cached &&
+          cached.mtimeMs === st.mtimeMs &&
+          cached.size === st.size &&
+          cached.extraKey === acpInfo.version
+        ) {
           metrics = cached.metrics
         } else {
           try {
             const text = fs.readFileSync(transcriptPath, 'utf8')
-            metrics = parseAntigravityTranscript(text, st.mtimeMs)
+            metrics = parseAntigravityTranscript(text, st.mtimeMs, acpInfo.map)
             this.fileCache.set(transcriptPath, {
               mtimeMs: st.mtimeMs,
               size: st.size,
               includeReasoning: true,
+              extraKey: acpInfo.version,
               metrics
             })
           } catch {
@@ -372,23 +460,25 @@ export class LocalRateCollector {
         if (metrics.outputTokens === 0 && metrics.turns === 0) continue
 
         const domain = domainByNativeId.get(nativeId)
+        const isPrimaryLink = domain?.nativeId === nativeId
         const workspaceId = domain?.workspaceId ?? null
         const workspaceName = workspaceId ? workspaces.byId.get(workspaceId)?.name ?? null : null
         const title =
-          domain?.title ??
+          (isPrimaryLink ? domain?.title : null) ??
           this.readAntigravityTitle(profileDir, nativeId) ??
+          domain?.title ??
           `Antigravity ${nativeId.slice(0, 8)}`
 
         const isRecentlyWritten = Date.now() - st.mtimeMs < 15_000
         let status: ConversationStatus = 'done'
-        if (domain?.claimStatus === 'live' && (domain.turnOpen || isRecentlyWritten)) {
+        if (isPrimaryLink && domain?.claimStatus === 'live' && (domain.turnOpen || isRecentlyWritten)) {
           status = 'working'
-        } else if (domain?.claimStatus === 'live') {
+        } else if (isPrimaryLink && domain?.claimStatus === 'live') {
           status = 'idle'
         }
 
         results.push({
-          id: domain?.sessionId ?? nativeId,
+          id: isPrimaryLink && domain ? domain.sessionId : nativeId,
           nativeId,
           title,
           agent: 'antigravity',
@@ -404,11 +494,12 @@ export class LocalRateCollector {
           outputTokens: metrics.outputTokens,
           rawOutputTokens: metrics.rawOutputTokens,
           reasoningTokens: metrics.reasoningTokens,
+          contextTokens: metrics.contextTokens,
           inputTokens: metrics.inputTokens,
           cacheReadTokens: metrics.cacheReadTokens,
           totalTokens: metrics.totalTokens,
           turns: metrics.turns,
-          updatedAt: Math.max(metrics.updatedAt, domain?.updatedAt ?? 0),
+          updatedAt: Math.max(metrics.updatedAt, isPrimaryLink ? domain?.updatedAt ?? 0 : 0),
           source: 'antigravity',
           recentTurns: metrics.recentTurns
         })
@@ -536,6 +627,7 @@ export class LocalRateCollector {
         outputTokens: entry.metrics.outputTokens,
         rawOutputTokens: entry.metrics.rawOutputTokens,
         reasoningTokens: entry.metrics.reasoningTokens,
+        contextTokens: entry.metrics.contextTokens,
         inputTokens: entry.metrics.inputTokens,
         cacheReadTokens: entry.metrics.cacheReadTokens,
         totalTokens: entry.metrics.totalTokens,
@@ -608,6 +700,7 @@ export class LocalRateCollector {
             mtimeMs: f.mtimeMs,
             size: f.size,
             includeReasoning,
+            extraKey: '',
             metrics
           })
         } catch {
@@ -640,6 +733,7 @@ export class LocalRateCollector {
         outputTokens: metrics.outputTokens,
         rawOutputTokens: metrics.rawOutputTokens,
         reasoningTokens: metrics.reasoningTokens,
+        contextTokens: metrics.contextTokens,
         inputTokens: metrics.inputTokens,
         cacheReadTokens: metrics.cacheReadTokens,
         totalTokens: metrics.totalTokens,
@@ -747,6 +841,7 @@ export class LocalRateCollector {
         outputTokens: hs.totalTokens,
         rawOutputTokens: hs.totalTokens,
         reasoningTokens: 0,
+        contextTokens: 0,
         inputTokens: 0,
         cacheReadTokens: 0,
         totalTokens: hs.totalTokens,

@@ -98,6 +98,7 @@ export type ParsedTranscriptMetrics = {
   outputTokens: number
   rawOutputTokens: number
   reasoningTokens: number
+  contextTokens: number
   inputTokens: number
   cacheReadTokens: number
   totalTokens: number
@@ -113,6 +114,7 @@ function finalizeSamples(
     outputTokens: number
     rawOutputTokens: number
     reasoningTokens: number
+    contextTokens: number
     inputTokens: number
     cacheReadTokens: number
     updatedAt: number
@@ -152,6 +154,7 @@ function finalizeSamples(
     outputTokens: totals.outputTokens,
     rawOutputTokens: totals.rawOutputTokens,
     reasoningTokens: totals.reasoningTokens,
+    contextTokens: totals.contextTokens,
     inputTokens: totals.inputTokens,
     cacheReadTokens: totals.cacheReadTokens,
     totalTokens,
@@ -169,19 +172,21 @@ type AntigravityStep = {
   input_tokens?: number
   cache_read_tokens?: number
   output_tokens?: number
+  response_id?: string
   tool_calls?: unknown[]
 }
 
 /**
- * 解析 Antigravity 的 transcript.jsonl。
- * - 当 PLANNER_RESPONSE 包含工具调用（紧随若干非 PLANNER_RESPONSE / 非 USER_INPUT 的步骤）时，
- *   模型会流式逐个发出工具参数，最后一个连续工具步骤的 created_at 即为该轮生成完成的时刻；
- * - 当它是文件末尾的最终文本回复（无后续步骤）且有合法 fileMtimeMs 时，取 fileMtimeMs - created_at；
- * - 不将后续 USER_INPUT 的时间作为模型耗时（避免把用户思考间隔算入生成时间）。
+ * 解析 Antigravity 的 transcript_full.jsonl / transcript.jsonl。
+ * - 只把紧随 PLANNER_RESPONSE 之后、数量不超过 tool_calls.length 的 GENERIC 步骤视为工具调用；
+ *   遇到 ERROR_MESSAGE / SYSTEM_MESSAGE / USER_INPUT / PLANNER_RESPONSE 立即停止，防止误将异常或空闲间隔算作生成时长。
+ * - 若提供了来自 acp-server-*.log 的 responseFirstTokenMs（response_id -> 首包到达毫秒时间戳），
+ *   则扣除 TTFT（firstToken - created_at），直接计算纯解码速率，同时统计真实 TTFT。
  */
 export function parseAntigravityTranscript(
   rawText: string,
-  fileMtimeMs?: number
+  fileMtimeMs?: number,
+  responseFirstTokenMs?: ReadonlyMap<string, number>
 ): ParsedTranscriptMetrics {
   const steps: AntigravityStep[] = []
   for (const rawLine of rawText.split('\n')) {
@@ -202,6 +207,7 @@ export function parseAntigravityTranscript(
   let outputTokens = 0
   let inputTokens = 0
   let cacheReadTokens = 0
+  let contextTokens = 0
   let updatedAt = fileMtimeMs && Number.isFinite(fileMtimeMs) ? fileMtimeMs : 0
 
   for (let i = 0; i < steps.length; i += 1) {
@@ -226,49 +232,83 @@ export function parseAntigravityTranscript(
     outputTokens += out
     inputTokens += inp
     cacheReadTokens += cache
+    if (inp + cache > 0) {
+      contextTokens = inp + cache
+    }
 
     if (out <= 0 || !Number.isFinite(createdMs)) continue
 
-    // 扫描紧跟在当前 PLANNER_RESPONSE 之后的连续工具步骤，取最后一个工具步骤的 created_at
+    // 只扫描紧跟在当前 PLANNER_RESPONSE 之后的 GENERIC 工具步骤，数量不超过 tool_calls.length
+    const expectedTools = Array.isArray(step.tool_calls) ? step.tool_calls.length : 0
     let endMs = NaN
-    let sawNextPlannerOrUser = false
-    for (let j = i + 1; j < steps.length; j += 1) {
-      const nextStep = steps[j]
-      if (nextStep.type === 'PLANNER_RESPONSE' || nextStep.type === 'USER_INPUT') {
-        sawNextPlannerOrUser = true
-        break
-      }
-      const nextMs =
-        typeof nextStep.created_at === 'string' ? Date.parse(nextStep.created_at) : NaN
-      if (Number.isFinite(nextMs) && nextMs >= createdMs) {
-        endMs = nextMs
+    let endFromFileMtime = false
+    let matchedTools = 0
+
+    if (expectedTools > 0) {
+      for (let j = i + 1; j < steps.length && matchedTools < expectedTools; j += 1) {
+        const nextStep = steps[j]
+        if (nextStep.type !== 'GENERIC') break
+        matchedTools += 1
+        const nextMs =
+          typeof nextStep.created_at === 'string' ? Date.parse(nextStep.created_at) : NaN
+        if (Number.isFinite(nextMs) && nextMs >= createdMs) {
+          endMs = nextMs
+        }
       }
     }
 
-    // 若为文件末尾无后续工具步骤的最终回复，用 fileMtimeMs 作为结束时刻
+    // 仅当它是整个文件的最后一条记录且无后续工具调用（纯文本最终回复）时，才使用 fileMtimeMs
+    const isFileLastStep = i === steps.length - 1
     if (
       !Number.isFinite(endMs) &&
-      !sawNextPlannerOrUser &&
+      isFileLastStep &&
+      expectedTools === 0 &&
       typeof fileMtimeMs === 'number' &&
       Number.isFinite(fileMtimeMs) &&
-      fileMtimeMs > createdMs
+      fileMtimeMs > createdMs &&
+      fileMtimeMs - createdMs <= 180_000
     ) {
       endMs = fileMtimeMs
+      endFromFileMtime = true
     }
 
     if (!Number.isFinite(endMs)) continue
 
-    let durationMs = endMs - createdMs
-    // transcript.jsonl created_at 为秒级精度；若同秒完成且输出量足够，按 1s 下界处理，否则跳过瞬时失真样本
-    if (durationMs === 0) {
-      if (out >= 30) {
-        durationMs = 1000
-      } else {
-        continue
+    // 查表获取 acp-server.log 中的毫秒级首响应时间戳（用于扣除 TTFT）
+    const rid = typeof step.response_id === 'string' ? step.response_id : ''
+    const rawFirstToken = rid && responseFirstTokenMs ? responseFirstTokenMs.get(rid) : undefined
+    let ttftMs: number | null = null
+    let durationMs: number
+
+    if (
+      typeof rawFirstToken === 'number' &&
+      Number.isFinite(rawFirstToken) &&
+      rawFirstToken >= createdMs - 1000 &&
+      rawFirstToken <= endMs + 1000
+    ) {
+      const clampedFirst = Math.max(createdMs, rawFirstToken)
+      const measuredTtft = clampedFirst - createdMs
+      if (measuredTtft >= 0 && measuredTtft <= 300_000) {
+        ttftMs = Math.round(measuredTtft)
       }
+      // transcript created_at 截断到整秒（平均少算 0.5s）；fileMtimeMs 已有毫秒精度无需补正
+      const adjustedEndMs = endFromFileMtime ? endMs : endMs + 500
+      durationMs = adjustedEndMs - clampedFirst
+      // 秒级截断下极短生成（< 800ms 或 < 100 tok 且 < 1.5s）波动过大，跳过瞬时速率采样
+      if (durationMs < 800 || (out < 100 && durationMs < 1500)) continue
+    } else {
+      // 无首包时间戳时的端到端回退
+      durationMs = endMs - createdMs
+      if (durationMs === 0) {
+        if (out >= 30) durationMs = 1000
+        else continue
+      }
+      // 过滤明显被长 TTFT 拖垮的短输出（例如 400k 上下文下 100 tok 等了 25s 首字）
+      if (out < 150 && durationMs > 12_000) continue
+      if (durationMs < 250) continue
     }
 
-    if (durationMs < 250 || durationMs > MAX_TURN_DURATION_MS) continue
+    if (durationMs > MAX_TURN_DURATION_MS) continue
 
     const tokPerSec = out / (durationMs / 1000)
     if (tokPerSec <= 0 || tokPerSec > MAX_REASONABLE_TOK_PER_SEC) continue
@@ -280,7 +320,7 @@ export function parseAntigravityTranscript(
       inputTokens: inp,
       durationMs,
       tokPerSec: roundRate(tokPerSec),
-      ttftMs: null,
+      ttftMs,
       model: step.model ?? model
     })
   }
@@ -290,10 +330,40 @@ export function parseAntigravityTranscript(
     outputTokens,
     rawOutputTokens: outputTokens,
     reasoningTokens: 0,
+    contextTokens,
     inputTokens,
     cacheReadTokens,
     updatedAt
   })
+}
+
+/**
+ * 从 Antigravity acp-server-*.log 解析每条 SSE 请求的首包到达时间（ResponseID -> ms）。
+ * glog 格式示例：I1230 17:05:47.393491  484 http_helpers.go:974] ... ResponseID: Y8k0...
+ */
+export function parseAcpResponseTimestamps(
+  logText: string,
+  year: number,
+  target: Map<string, number> = new Map()
+): Map<string, number> {
+  const re = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d+)\s+.*ResponseID:\s*([A-Za-z0-9_-]+)/
+  for (const rawLine of logText.split('\n')) {
+    if (!rawLine.includes('ResponseID:')) continue
+    const m = rawLine.match(re)
+    if (!m) continue
+    const month = Number(m[1])
+    const day = Number(m[2])
+    const hour = Number(m[3])
+    const minute = Number(m[4])
+    const second = Number(m[5])
+    const ms = Math.floor(Number(m[6].slice(0, 3).padEnd(3, '0')))
+    const rid = m[7]
+    const ts = new Date(year, month - 1, day, hour, minute, second, ms).getTime()
+    if (Number.isFinite(ts) && !target.has(rid)) {
+      target.set(rid, ts)
+    }
+  }
+  return target
 }
 
 export type OpenCodeMessageData = {
@@ -333,6 +403,7 @@ export function parseOpenCodeMessages(
   let outputTokens = 0
   let rawOutputTokens = 0
   let reasoningTokens = 0
+  let contextTokens = 0
   let inputTokens = 0
   let cacheReadTokens = 0
   let updatedAt = fallbackUpdatedAt
@@ -352,6 +423,8 @@ export function parseOpenCodeMessages(
     const reason = typeof tok.reasoning === 'number' && tok.reasoning > 0 ? tok.reasoning : 0
     const inp = typeof tok.input === 'number' && tok.input > 0 ? tok.input : 0
     const cacheRead = typeof tok.cache?.read === 'number' && tok.cache.read > 0 ? tok.cache.read : 0
+    const cacheWrite =
+      typeof tok.cache?.write === 'number' && tok.cache.write > 0 ? tok.cache.write : 0
     const genTokens = includeReasoning ? out + reason : out
 
     rawOutputTokens += out
@@ -359,6 +432,9 @@ export function parseOpenCodeMessages(
     outputTokens += genTokens
     inputTokens += inp
     cacheReadTokens += cacheRead
+    if (inp + cacheRead + cacheWrite > 0) {
+      contextTokens = inp + cacheRead + cacheWrite
+    }
 
     if (genTokens <= 0 || !t) continue
 
@@ -413,6 +489,7 @@ export function parseOpenCodeMessages(
     outputTokens,
     rawOutputTokens,
     reasoningTokens,
+    contextTokens,
     inputTokens,
     cacheReadTokens,
     updatedAt
@@ -432,6 +509,7 @@ export function parseGenericAgentJsonl(
   let outputTokens = 0
   let rawOutputTokens = 0
   let reasoningTokens = 0
+  let contextTokens = 0
   let inputTokens = 0
   let cacheReadTokens = 0
   let updatedAt = fileMtimeMs
@@ -481,6 +559,8 @@ export function parseGenericAgentJsonl(
             0
         ) || 0
 
+      if (inp + cache > 0) contextTokens = inp + cache
+
       if (out > 0 || reason > 0) {
         const genTokens = includeReasoning ? out + reason : out
         rawOutputTokens += out
@@ -523,6 +603,7 @@ export function parseGenericAgentJsonl(
       const deltaIn = Number(last?.input_tokens ?? 0) || 0
       const deltaCache = Number(last?.cached_input_tokens ?? 0) || 0
       if (totalOut > prevCumulativeOut) prevCumulativeOut = totalOut
+      if (deltaIn + deltaCache > 0) contextTokens = deltaIn + deltaCache
 
       const genTokens = includeReasoning ? deltaOut + deltaReason : deltaOut
       if (genTokens > 0) {
@@ -562,6 +643,7 @@ export function parseGenericAgentJsonl(
     outputTokens,
     rawOutputTokens,
     reasoningTokens,
+    contextTokens,
     inputTokens,
     cacheReadTokens,
     updatedAt
@@ -714,12 +796,11 @@ export function buildStatusBarView(params: {
   if (current.avgTtftMs !== null) {
     parts.push(`TTFT ${formatTtft(current.avgTtftMs)}`)
   }
+  if (current.contextTokens > 0) {
+    parts.push(`上下文 ${formatTokens(current.contextTokens)}`)
+  }
   if (current.outputTokens > 0) {
-    const io =
-      current.inputTokens > 0
-        ? `出 ${formatTokens(current.outputTokens)} / 入 ${formatTokens(current.inputTokens)}`
-        : `出 ${formatTokens(current.outputTokens)}`
-    parts.push(io)
+    parts.push(`出 ${formatTokens(current.outputTokens)}`)
   }
   parts.push('点击切换模式')
 
